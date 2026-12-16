@@ -6,9 +6,9 @@
     <AssemblyName>sakana-auth</AssemblyName>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="tests/**/*.cs" />
     <InternalsVisibleTo Include="SakanaAuth.Tests" />
   </ItemGroup>
 </Project>

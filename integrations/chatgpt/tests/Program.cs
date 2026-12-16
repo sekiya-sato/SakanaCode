@@ -67,6 +67,7 @@ static async Task ExerciseAsync()
     int sakanaRequests = 0;
     int openAiRequests = 0;
     int toolResults = 0;
+    int webUiRequests = 0;
     upstream.MapGet("/keys", () => Results.Json(new { keys = new[]
     {
         new { kid = "test-key", kty = "RSA", n = WebEncoders.Base64UrlEncode(parameters.Modulus!),
@@ -126,8 +127,34 @@ static async Task ExerciseAsync()
         Interlocked.Increment(ref sakanaRequests);
         await CompleteAsync(context, "Sakana AI mock response");
     });
+    upstream.MapGet("/webui/openai/models", (HttpRequest request) => request.Headers.Authorization == "Bearer webui-fixture"
+        ? Results.Json(new { data = new[] { new { id = "qwen3.5-2b" }, new { id = "qwen3-8b" } } })
+        : Results.Unauthorized());
+    upstream.MapGet("/updated/openai/models", (HttpRequest request) => request.Headers.Authorization == "Bearer webui-updated"
+        ? Results.Json(new { data = new[] { new { id = "qwen3-8b" } } }) : Results.Unauthorized());
+    upstream.MapPost("/webui/openai/responses", async (HttpContext context) =>
+    {
+        Assert(context.Request.Headers.Authorization == "Bearer webui-fixture", "Open WebUI receives its own key");
+        var body = (await context.Request.ReadFromJsonAsync<JsonObject>(cancellation))!;
+        var expectedModel = Interlocked.Increment(ref webUiRequests) == 1 ? "qwen3.5-2b" : "qwen3-8b";
+        Assert((string?)body["model"] == expectedModel && (bool?)body["stream"] == true, "WebUI saved model and per-run override");
+        Assert(!body.ContainsKey("reasoning") && body.ContainsKey("metadata"), "WebUI receives the verified CLI request format");
+        await CompleteAsync(context, "Open WebUI mock response");
+    });
+    upstream.MapPost("/updated/openai/responses", async (HttpContext context) =>
+    {
+        Assert(context.Request.Headers.Authorization == "Bearer webui-updated", "updated URL receives the updated key");
+        var body = (await context.Request.ReadFromJsonAsync<JsonObject>(cancellation))!;
+        Assert((string?)body["model"] == "qwen3-8b", "new saved WebUI model selected");
+        Interlocked.Increment(ref webUiRequests);
+        await CompleteAsync(context, "Updated Open WebUI mock response");
+    });
     await upstream.StartAsync(cancellation);
     var root = new Uri(upstream.Urls.Single());
+    var webUiBase = OpenWebUiSettings.NormalizeApiBase(new Uri(root, "/webui").AbsoluteUri);
+    var updatedBase = OpenWebUiSettings.NormalizeApiBase(new Uri(root, "/updated/openai/").AbsoluteUri);
+    Assert(webUiBase == new Uri(root, "/webui/openai/") && updatedBase == new Uri(root, "/updated/openai/"),
+        "Open WebUI URLs accept both the host path and full API base");
     var endpoints = new OpenAiEndpoints(root, new(root, "/authorize"), new(root, "/token"), new(root, "/keys"), new(root, "/openai/"));
     var login = new ChatGptLogin(http, endpoints);
     var authorization = login.AuthorizationUrl("urn:uuid:fixture", redirect, state, nonce, verifier);
@@ -151,6 +178,10 @@ static async Task ExerciseAsync()
         var store = new ProfileStore(home);
         var relay = new ResponsesRelay(http, store, login, endpoints, new Uri(root, "/sakana/"));
         Assert((await store.ReadAsync(cancellation)).Active is null, "first launch has no selection");
+        File.WriteAllBytes(Path.Combine(home, "credentials.dpapi"),
+            Dpapi.Transform("""{"HostId":"urn:uuid:legacy","Active":0,"SakanaKey":"sakana-fixture"}"""u8.ToArray(), encrypt: true));
+        var legacy = await store.ReadAsync(cancellation);
+        Assert(legacy.Active == Provider.Sakana && legacy.OpenWebUi is null, "previous credential format still works");
         await relay.ActivateSakanaAsync("sakana-fixture", cancellation);
         Assert((await store.ReadAsync(cancellation)).Active == Provider.Sakana, "initial Sakana sign-in");
         await RunSakanaAsync(Provider.Sakana, relay, home, workspace, cancellation);
@@ -166,11 +197,39 @@ static async Task ExerciseAsync()
         await RunSakanaAsync(Provider.ChatGpt, relay, home, workspace, cancellation);
         Assert(refreshes == 1 && (await store.ReadAsync(cancellation)).ChatGpt?.RefreshToken == "openai-rotated",
             "concurrent model and response requests share one rotated token");
+
+        await relay.ConfigureOpenWebUiAsync(webUiBase, "webui-fixture", models =>
+        {
+            Assert(models.SequenceEqual(["qwen3.5-2b", "qwen3-8b"]), "Open WebUI model list available for selection");
+            return Task.FromResult("qwen3.5-2b");
+        }, cancellation);
+        var beforeUpdate = await store.ReadAsync(cancellation);
+        Assert(beforeUpdate.Active == Provider.OpenWebUi, "switch ChatGPT to Open WebUI");
+        await RunSakanaAsync(Provider.OpenWebUi, relay, home, workspace, cancellation);
+        await RunSakanaAsync(Provider.OpenWebUi, relay, home, workspace, cancellation, "--model", "qwen3-8b");
+        try
+        {
+            await relay.ConfigureOpenWebUiAsync(updatedBase, "invalid", _ => Task.FromResult("qwen3-8b"), cancellation);
+            throw new Exception("invalid WebUI key must fail");
+        }
+        catch (HttpRequestException) { }
+        try
+        {
+            await relay.ConfigureOpenWebUiAsync(updatedBase, "webui-updated", _ => Task.FromResult("missing"), cancellation);
+            throw new Exception("unknown WebUI model must fail");
+        }
+        catch (InvalidOperationException) { }
+        Assert(await store.ReadAsync(cancellation) == beforeUpdate, "WebUI connection, key and model survive rejected changes");
+        await relay.ConfigureOpenWebUiAsync(updatedBase, "webui-updated", models => Task.FromResult(models.Single()), cancellation);
+        await RunSakanaAsync(Provider.OpenWebUi, relay, home, workspace, cancellation);
         await relay.ActivateSakanaAsync("sakana-fixture", cancellation);
-        Assert((await store.ReadAsync(cancellation)).Active == Provider.Sakana, "switch ChatGPT to Sakana");
+        var finalProfile = await store.ReadAsync(cancellation);
+        Assert(finalProfile.Active == Provider.Sakana && finalProfile.ChatGpt?.RefreshToken == "openai-rotated" &&
+            finalProfile.OpenWebUi?.Model == "qwen3-8b", "switch back to Sakana and keep the other logins saved");
         await RunSakanaAsync(Provider.Sakana, relay, home, workspace, cancellation);
-        Assert(sakanaRequests == 2 && openAiRequests == 2 && toolResults == 1, "both upstreams and the tool round trip exercised");
-        Console.WriteLine("PASS: OAuth callback validation, DPAPI, refresh, switching, and Windows sakana.exe responses.");
+        Assert(sakanaRequests == 2 && openAiRequests == 2 && webUiRequests == 3 && toolResults == 1,
+            "all three upstreams and the tool round trip exercised");
+        Console.WriteLine("PASS: OAuth, DPAPI, refresh, and switching among Sakana AI, OpenAI and Open WebUI.");
     }
     finally
     {
@@ -186,10 +245,11 @@ static void Assert(bool condition, string description)
         throw new InvalidOperationException(description);
 }
 
-static async Task RunSakanaAsync(Provider provider, ResponsesRelay relay, string home, string workspace, CancellationToken cancellation)
+static async Task RunSakanaAsync(Provider provider, ResponsesRelay relay, string home, string workspace,
+    CancellationToken cancellation, params string[] modelArguments)
 {
     var exitCode = await SakanaAuth.Program.RunAsync(provider, relay, home,
-        ["--permission-mode", "read-only", "--no-web-search", "-C", workspace, "exec", "Test response"],
+        [.. modelArguments, "--permission-mode", "read-only", "--no-web-search", "-C", workspace, "exec", "Test response"],
         cancellation);
     Assert(exitCode == 0, $"Windows CLI exit status for {provider}: {exitCode}");
 }

@@ -11,38 +11,71 @@ namespace SakanaAuth;
 internal sealed class ResponsesRelay(HttpClient http, ProfileStore store, ChatGptLogin login,
     OpenAiEndpoints openAi, Uri sakanaApi)
 {
+    private sealed record Connection(Uri ApiBase, string ApiKey);
+
     public async Task ActivateSakanaAsync(string key, CancellationToken cancellation)
     {
-        await ListAsync(Provider.Sakana, key, cancellation);
+        await ListAsync(Provider.Sakana, new(sakanaApi, key), cancellation);
         await store.EditAsync(profile => Task.FromResult((profile with { Active = Provider.Sakana, SakanaKey = key }, true)),
             cancellation);
     }
 
     public async Task ActivateChatGptAsync(LoginTokens tokens, CancellationToken cancellation)
     {
-        await ListAsync(Provider.ChatGpt, tokens.AccessToken, cancellation);
+        await ListAsync(Provider.ChatGpt, new(openAi.Api, tokens.AccessToken), cancellation);
         await store.EditAsync(profile => Task.FromResult((profile with { Active = Provider.ChatGpt, ChatGpt = tokens }, true)),
             cancellation);
     }
 
-    public async Task<JsonArray> ListAsync(Provider provider, CancellationToken cancellation)
-        => await ListAsync(provider, await CredentialAsync(provider, cancellation), cancellation);
-
-    private async Task<JsonArray> ListAsync(Provider provider, string credential, CancellationToken cancellation)
+    public async Task ConfigureOpenWebUiAsync(Uri apiBase, string apiKey,
+        Func<IReadOnlyList<string>, Task<string>> chooseModel, CancellationToken cancellation)
     {
-        using var response = await SendAsync(provider, credential, "models", null, cancellation);
+        var catalog = await ListAsync(Provider.OpenWebUi, new(apiBase, apiKey), cancellation);
+        var models = catalog.OfType<JsonObject>()
+            .Where(model => (bool?)model["disabled"] != true)
+            .Select(model => (string?)model["id"])
+            .OfType<string>()
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (models.Length == 0)
+            throw new InvalidDataException("Open WebUI に選択できるモデルがありません。");
+
+        var model = await chooseModel(models);
+        if (!models.Contains(model, StringComparer.Ordinal))
+            throw new InvalidOperationException("Open WebUI の一覧にあるモデルを選んでください。");
+
+        var settings = new OpenWebUiSettings(apiBase, apiKey, model);
+        await store.EditAsync(profile => Task.FromResult((profile with
+        {
+            Active = Provider.OpenWebUi,
+            OpenWebUi = settings
+        }, true)), cancellation);
+    }
+
+    public async Task<OpenWebUiSettings> GetOpenWebUiSettingsAsync(CancellationToken cancellation)
+        => (await store.ReadAsync(cancellation)).OpenWebUi ?? throw LoginRequired();
+
+    public async Task<JsonArray> ListAsync(Provider provider, CancellationToken cancellation,
+        OpenWebUiSettings? webUi = null)
+        => await ListAsync(provider, await ConnectAsync(provider, webUi, cancellation), cancellation);
+
+    private async Task<JsonArray> ListAsync(Provider provider, Connection connection, CancellationToken cancellation)
+    {
+        using var response = await SendAsync(provider, connection, "models", null, cancellation);
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"モデル一覧を取得できません (HTTP {(int)response.StatusCode})。");
         return (await ReadModelsAsync(provider, response, cancellation))["data"]!.AsArray();
     }
 
-    public void Map(WebApplication app, Provider provider, string localKey)
+    public void Map(WebApplication app, Provider provider, string localKey, OpenWebUiSettings? webUi = null)
     {
-        app.MapGet("/v1/models", (HttpContext ctx) => ForwardAsync(ctx, provider, localKey, "models"));
-        app.MapPost("/v1/responses", (HttpContext ctx) => ForwardAsync(ctx, provider, localKey, "responses"));
+        app.MapGet("/v1/models", (HttpContext ctx) => ForwardAsync(ctx, provider, localKey, "models", webUi));
+        app.MapPost("/v1/responses", (HttpContext ctx) => ForwardAsync(ctx, provider, localKey, "responses", webUi));
     }
 
-    private async Task ForwardAsync(HttpContext ctx, Provider provider, string localKey, string endpoint)
+    private async Task ForwardAsync(HttpContext ctx, Provider provider, string localKey, string endpoint,
+        OpenWebUiSettings? webUi)
     {
         var supplied = ctx.Request.Headers.Authorization.ToString();
         if (!CryptographicOperations.FixedTimeEquals(
@@ -67,12 +100,12 @@ internal sealed class ResponsesRelay(HttpClient http, ProfileStore store, ChatGp
                 if (provider == Provider.ChatGpt)
                     AdaptRequest(payload);
             }
-            var credential = await CredentialAsync(provider, cancellation);
-            using var first = await SendAsync(provider, credential, endpoint, payload, cancellation);
+            var connection = await ConnectAsync(provider, webUi, cancellation);
+            using var first = await SendAsync(provider, connection, endpoint, payload, cancellation);
             if (provider == Provider.ChatGpt && first.StatusCode == HttpStatusCode.Unauthorized)
             {
-                var replacement = await CredentialAsync(provider, cancellation, credential);
-                if (replacement != credential)
+                var replacement = await ConnectAsync(provider, null, cancellation, connection.ApiKey);
+                if (replacement != connection)
                 {
                     using var retry = await SendAsync(provider, replacement, endpoint, payload, cancellation);
                     await WriteAsync(ctx, provider, endpoint, retry, cancellation);
@@ -93,11 +126,19 @@ internal sealed class ResponsesRelay(HttpClient http, ProfileStore store, ChatGp
         }
     }
 
-    private Task<string> CredentialAsync(Provider provider, CancellationToken cancellation, string? rejected = null) =>
-        store.EditAsync(async profile =>
+    private async Task<Connection> ConnectAsync(Provider provider, OpenWebUiSettings? webUi,
+        CancellationToken cancellation, string? rejected = null)
+    {
+        if (provider == Provider.OpenWebUi)
+        {
+            webUi ??= await GetOpenWebUiSettingsAsync(cancellation);
+            return new(webUi.ApiBase, webUi.ApiKey);
+        }
+
+        return await store.EditAsync<Connection>(async profile =>
         {
             if (provider == Provider.Sakana)
-                return (profile, profile.SakanaKey ?? throw LoginRequired());
+                return (profile, new(sakanaApi, profile.SakanaKey ?? throw LoginRequired()));
 
             var tokens = profile.ChatGpt ?? throw LoginRequired();
             var now = DateTimeOffset.UtcNow;
@@ -107,17 +148,18 @@ internal sealed class ResponsesRelay(HttpClient http, ProfileStore store, ChatGp
                 tokens = await login.RefreshAsync(tokens, cancellation);
                 profile = profile with { ChatGpt = tokens };
             }
-            return (profile, tokens.AccessToken);
+            return (profile, new(openAi.Api, tokens.AccessToken));
         }, cancellation);
+    }
 
     private static InvalidOperationException LoginRequired() => new("login で認証してください。");
 
-    private async Task<HttpResponseMessage> SendAsync(Provider provider, string credential,
+    private async Task<HttpResponseMessage> SendAsync(Provider provider, Connection connection,
         string endpoint, JsonObject? payload, CancellationToken cancellation)
     {
         using var request = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post,
-            new Uri(provider == Provider.ChatGpt ? openAi.Api : sakanaApi, endpoint));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+            new Uri(connection.ApiBase, endpoint));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", connection.ApiKey);
         request.Headers.UserAgent.ParseAdd("SakanaCode-Auth/1.0");
         if (provider == Provider.Sakana && endpoint == "models")
             request.Headers.Add("X-Sakana-Include-Model-Metadata", "true");
@@ -176,7 +218,7 @@ internal sealed class ResponsesRelay(HttpClient http, ProfileStore store, ChatGp
     {
         var catalog = await reply.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellation)
             ?? throw new InvalidDataException("モデル一覧が空です。");
-        if (provider == Provider.Sakana && catalog["data"] is JsonArray { Count: > 0 })
+        if (provider is Provider.Sakana or Provider.OpenWebUi && catalog["data"] is JsonArray { Count: > 0 })
             return catalog;
         if (provider == Provider.ChatGpt && catalog["models"] is JsonArray models)
         {

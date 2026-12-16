@@ -7,14 +7,30 @@ using System.Text.Json;
 
 namespace SakanaAuth;
 
-internal enum Provider { Sakana, ChatGpt }
+internal enum Provider { Sakana, ChatGpt, OpenWebUi }
 
 internal sealed record LoginTokens(
     string ClientId, string Subject, string IdToken, string AccessToken, string RefreshToken,
     DateTimeOffset ExpiresAt, DateTimeOffset RefreshAfter);
 
 internal sealed record Profile(string HostId, Provider? Active = null,
-    string? SakanaKey = null, LoginTokens? ChatGpt = null);
+    string? SakanaKey = null, LoginTokens? ChatGpt = null, OpenWebUiSettings? OpenWebUi = null);
+
+internal sealed record OpenWebUiSettings(Uri ApiBase, string ApiKey, string Model)
+{
+    public static Uri NormalizeApiBase(string input)
+    {
+        if (!Uri.TryCreate(input.Trim(), UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https") || uri.Host.Length == 0 ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+            throw new InvalidOperationException("Open WebUI の HTTP または HTTPS の URL を入力してください。");
+
+        var path = uri.AbsolutePath.TrimEnd('/');
+        if (!path.EndsWith("/openai", StringComparison.Ordinal))
+            path += "/openai";
+        return new UriBuilder(uri) { Path = path + "/" }.Uri;
+    }
+}
 
 internal sealed class ProfileStore(string directory)
 {

@@ -14,7 +14,7 @@
 
 sekiya-sato による [Sakana Code](https://github.com/SakanaAI/SakanaCode) の Windows 対応フォークです。ライセンスは Apache-2.0 です。
 
-Windows 版 CLI のビルド、PowerShell の実行制限、Sakana AI と ChatGPT の認証切り替えに対応しています。変更点と手順は [Windows フォークの README](README_WINDOWS.md) にまとめています。
+Windows 版 CLI のビルド、PowerShell の実行制限、Sakana AI・ChatGPT・Open WebUI の認証切り替えに対応しています。変更点と手順は [Windows フォークの README](README_WINDOWS.md) にまとめています。
 
 このフォークの動作は保証されません。
 
