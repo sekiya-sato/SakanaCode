@@ -61,7 +61,13 @@ const PROBE: (&str, &[&str]) = ("bash", &["-c", "true"]);
 #[cfg(target_os = "windows")]
 const PROBE: (&str, &[&str]) = (
     "powershell.exe",
-    &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+    &[
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "exit 0",
+    ],
 );
 
 /// What a policy asks for and this host's sandbox does not give, with the
@@ -103,7 +109,7 @@ fn name(_policy: &Policy) -> anyhow::Result<String> {
 ///
 /// On Linux the sandbox starts the host program again inside itself, to apply
 /// the rules a process can only put on itself; on Windows, to start the
-/// command under a restricted token, which tokio cannot. In that run this
+/// command at Low integrity, which tokio cannot. In that run this
 /// becomes (or waits for) the command and never returns, or fails, and the
 /// host must exit.
 pub fn enter() -> std::io::Result<()> {

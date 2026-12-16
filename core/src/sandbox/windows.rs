@@ -1,32 +1,48 @@
-//! Windows backend: a write-restricted token, with the policy's write rules
-//! as ACEs for one sandbox SID.
+//! Windows backend: the command runs at Low integrity, and the policy's write
+//! rules are integrity labels.
 //!
 //! Windows has no way to hand a process path rules the way Seatbelt and
-//! Landlock do. What it has is the access check itself: a token created with
-//! `WRITE_RESTRICTED` passes a write only when one of its restricting SIDs is
-//! granted it too. The restricting SIDs here are a sandbox SID that no
-//! account holds, Everyone and the logon session (the last two keep the
-//! console, pipes and session objects working). So:
+//! Landlock do. What it has is mandatory integrity control: a process cannot
+//! write to, delete or rename an object labelled above its own level, and
+//! everything unlabelled counts as Medium, the level of the user's own
+//! programs. So the command runs at Low, and:
 //!
-//! - each writable root carries an inheritable ACE granting the sandbox SID
-//!   write access, and the command writes nowhere else that Everyone or the
-//!   logon session may not;
-//! - each trap file that exists carries an ACE denying the sandbox SID write
-//!   access, and each unmovable directory one denying it `DELETE`;
-//! - commands get a temporary folder of their own, since the user's `%TEMP%`
-//!   is too large to label.
+//! - each writable root, and the commands' own temporary folder, is labelled
+//!   Low, inherited by everything beneath;
+//! - each trap file that exists is labelled Medium again;
+//! - everything else, home and the folders above a root included, is Medium
+//!   already and needs no label.
 //!
-//! The ACEs stay on the folders after the command: they name a SID only these
-//! tokens hold, and labelling a tree again would walk it again.
+//! A label cannot keep an unmovable folder inside a root (`.git`, `.cargo`)
+//! in place while what it holds stays writable: an object carries one
+//! integrity label, and it either passes to what is beneath or not. So the
+//! token also lists every group of its user, and a sandbox SID no account
+//! holds, as restricting SIDs: every access is then checked twice, the
+//! second time against those, which grant what the user's groups do and
+//! fall to an ACE denying the sandbox SID. The folder denies it `DELETE`,
+//! and its parent `FILE_DELETE_CHILD`, which would delete or rename the
+//! folder whatever the folder's own ACEs say.
 //!
-//! Reads and the network are not confined: [`warning`] says so, and a policy
-//! that denies the network is refused. Trap files that do not exist yet can
-//! be created, since an ACE needs an object to sit on.
+//! The labels and ACEs stay after the command: relabelling a tree walks all
+//! of it.
+//! The home folder, or a folder holding it, is refused as a writable root:
+//! labelled Low, every Low program could write all of it.
+//!
+//! What this leaves open, as [`warning`] says: reads are not confined (a Low
+//! process reads what its user may, except listing the profile folder
+//! itself), and trap files that do not exist yet can be created, since a
+//! label needs an object to sit on. The network cannot be closed without a
+//! firewall rule, so a policy that denies it is refused. Other Low programs
+//! of the same user can write a labelled root too.
+//!
+//! A write-restricted token was tried first and does not hold: Windows checks
+//! `DELETE` against the token's normal groups only, so a command could still
+//! delete anything its user may.
 //!
 //! tokio cannot start a process under another token, so, as on Linux, this
-//! program starts again ([`enter`]) and launches the command under the token
-//! from there. A job that kills on close holds the command until it ends, so
-//! killing the step kills the command too.
+//! program starts again ([`enter`]) and launches the command from there. A
+//! job that kills on close holds the command until it ends, so killing the
+//! step kills the command too.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -37,26 +53,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use tokio::process::Command;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_ALL, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS, EXPLICIT_ACCESS_W,
+    NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CreateRestrictedToken, EqualSid, GetAce, GetAclInformation,
-    GetTokenInformation, SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenUser,
-    ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    TOKEN_USER, WRITE_RESTRICTED,
+    AclSizeInformation, CreateRestrictedToken, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorSacl, GetTokenInformation, SetTokenInformation, TokenGroups,
+    TokenIntegrityLevel, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
+    PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
-    WRITE_OWNER,
-};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -75,24 +89,23 @@ use super::Warning;
 use crate::policy::Policy;
 
 /// The first argument of this program started as the step that launches the
-/// command under the token; the command follows.
-const INNER_STEP: &str = "--sandbox-restricted-token";
+/// command at Low integrity; the command follows.
+const INNER_STEP: &str = "--sandbox-low-integrity";
 
-/// The SID the ACEs grant and deny. No account holds it: only the tokens made
+/// The Low integrity level, as a SID.
+const LOW_INTEGRITY_SID: &str = "S-1-16-4096";
+
+/// The SID the deny ACEs name. No account holds it: only the tokens made
 /// here list it, as a restricting SID.
 const SANDBOX_SID: &str = "S-1-5-21-3141592653-589793238-462643383-4242";
 
-/// The two other restricting SIDs: Everyone, and (looked up per token) the
-/// logon session.
-const EVERYONE_SID: &str = "S-1-1-0";
+/// Token group attributes: enabled, deny-only, and the integrity label.
+const SE_GROUP_ENABLED: u32 = 0x4;
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
+const SE_GROUP_INTEGRITY: u32 = 0x20;
 
-/// `SE_GROUP_LOGON_ID`: the token group naming the logon session.
-const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
-
-/// `ACE_HEADER::AceType` of an access-allowed and an access-denied ACE.
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+/// `ACE_HEADER` values: an access-denied ACE, and one inherited from above.
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
-/// `ACE_HEADER::AceFlags`: inherited from the parent, not set here.
 const INHERITED_ACE: u8 = 0x10;
 
 /// The commands' own temporary folder, under the user's.
@@ -100,7 +113,8 @@ const TEMP_SUBDIR: &str = "sakanacode-sandbox";
 
 /// What this backend leaves open, for [`warning`] and the backend's name.
 const WRITES_ONLY: &str = "the Windows sandbox confines writes only (reads, credential files \
-     included, are not confined, and protected files that do not exist yet can be created)";
+     included, are not confined, and protected files that do not exist yet, such as \
+     .cargo/config.toml, can be created)";
 
 /// Why a policy without the network is refused.
 const NO_NETWORK: &str = "Windows cannot keep shell commands off the network without a firewall \
@@ -125,18 +139,43 @@ pub fn warning(policy: &Policy) -> Option<Warning> {
 /// The backend confining `policy`, or why it cannot.
 pub fn name(policy: &Policy) -> anyhow::Result<String> {
     anyhow::ensure!(policy.allows_network(), NO_NETWORK);
-    Ok(format!(
-        "restricted token (write-restricted); {}",
-        Warning::Weak(WRITES_ONLY.to_owned())
-    ))
+    Ok(
+        "Low integrity level; writes outside the workspace and protected files that exist \
+        are refused, but reads (credential files included) are not confined, and protected \
+        files that do not exist yet, such as .cargo/config.toml, can be created"
+            .to_owned(),
+    )
+}
+
+/// The integrity label a path gets, as the SACL of an SDDL string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    /// A writable root: Low, inherited by everything beneath.
+    Writable,
+    /// A trap folder: Medium, inherited by everything beneath.
+    TrapFolder,
+    /// A trap file: Medium.
+    TrapFile,
+}
+
+impl Label {
+    /// The mandatory label ACEs, each as `ConvertSecurityDescriptorToString…`
+    /// writes it back: `NW` is no-write-up, `LW` Low and `ME` Medium.
+    const fn aces(self) -> &'static [&'static str] {
+        match self {
+            Self::Writable => &["(ML;OICI;NW;;;LW)"],
+            Self::TrapFolder => &["(ML;OICI;NW;;;ME)"],
+            Self::TrapFile => &["(ML;;NW;;;ME)"],
+        }
+    }
 }
 
 /// `program` confined to `policy`: this program again, as the step that
-/// launches it under a write-restricted token. Labels the writable roots and
-/// the trap files first.
+/// launches it at Low integrity. Labels the writable roots and the trap
+/// files first.
 pub fn confine(
     policy: &Policy,
-    _home: Option<&Path>,
+    home: Option<&Path>,
     _cwd: &Path,
     program: &str,
 ) -> anyhow::Result<Command> {
@@ -153,19 +192,45 @@ pub fn confine(
     let Some(writable) = policy.writable_paths() else {
         return Ok(Command::new(program));
     };
-    let sandbox = Sid::parse(SANDBOX_SID)?;
+    // The Unix entries (`/tmp`, `/dev`) are not absolute here and drop out.
+    let roots: Vec<&PathBuf> = writable
+        .iter()
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .collect();
+    for root in &roots {
+        anyhow::ensure!(
+            root.parent().is_some() && !home.is_some_and(|home| home.starts_with(root)),
+            "refusing to run {}: the Windows sandbox would make {} writable to every \
+             low-integrity program; open a project folder instead",
+            program.display(),
+            root.display()
+        );
+    }
     let temp = std::env::temp_dir().join(TEMP_SUBDIR);
     std::fs::create_dir_all(&temp).with_context(|| format!("create {}", temp.display()))?;
-    // The Unix entries (`/tmp`, `/dev`) are not absolute here and drop out.
-    let roots = writable.iter().filter(|path| path.is_absolute() && path.is_dir());
-    for root in roots.chain([&temp]) {
-        label(root, &sandbox, Rule::Write)?;
+    for root in roots.iter().copied().chain([&temp]) {
+        label(root, Label::Writable)?;
     }
-    for path in policy.protected_paths().iter().filter(|path| path.exists()) {
-        label(path, &sandbox, Rule::DenyWrite)?;
+    // Only inside a root: home and the folders above a root are Medium, so
+    // nothing there can be deleted or renamed already.
+    let inside = |path: &PathBuf| {
+        roots
+            .iter()
+            .any(|root| path.starts_with(root) && path != *root)
+    };
+    let sandbox = Sid::parse(SANDBOX_SID)?;
+    for path in policy.unlink_denied_paths() {
+        if let (true, Some(parent)) = (inside(&path), path.parent()) {
+            deny(&path, &sandbox, DELETE)?;
+            deny(parent, &sandbox, FILE_DELETE_CHILD)?;
+        }
     }
-    for path in policy.unlink_denied_paths().iter().filter(|path| path.exists()) {
-        label(path, &sandbox, Rule::DenyDelete)?;
+    for path in &policy.protected_paths() {
+        if path.is_dir() {
+            label(path, Label::TrapFolder)?;
+        } else if path.exists() {
+            label(path, Label::TrapFile)?;
+        }
     }
     let exe = std::env::current_exe().context("find this program to start the sandbox")?;
     let mut cmd = Command::new(exe);
@@ -196,56 +261,103 @@ fn resolve(program: &str) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("cannot find {program} on PATH"))
 }
 
-/// The ACE a path carries for the sandbox SID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
-    /// A writable root: writes allowed, inherited by everything beneath.
-    Write,
-    /// A trap file or folder: writes denied, inherited by everything beneath.
-    DenyWrite,
-    /// An unmovable folder: it cannot be deleted or renamed away.
-    DenyDelete,
+/// Give `path` the integrity label `label`, unless it has it already.
+/// Setting it passes an inheritable label to everything beneath.
+fn label(path: &Path, label: Label) -> anyhow::Result<()> {
+    let name = wide(path.as_os_str());
+    let current = current_label(&name)
+        .with_context(|| format!("read the integrity label of {}", path.display()))?;
+    if label.aces().iter().all(|ace| current.contains(ace)) {
+        return Ok(());
+    }
+    let sddl = wide(OsStr::new(&format!("S:{}", label.aces().concat())));
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated; the descriptor is freed by `_owner`.
+    let parsed = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    };
+    let _owner = Local(descriptor);
+    if parsed == 0 {
+        return Err(io::Error::last_os_error()).context("build an integrity label");
+    }
+    let (mut present, mut defaulted) = (0, 0);
+    let mut sacl: *mut ACL = null_mut();
+    // SAFETY: the descriptor was just built; `sacl` points into it.
+    let read = unsafe {
+        GetSecurityDescriptorSacl(
+            descriptor,
+            &raw mut present,
+            &raw mut sacl,
+            &raw mut defaulted,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error()).context("build an integrity label");
+    }
+    // SAFETY: `name` is NUL-terminated and `sacl` lives in `descriptor`.
+    let error = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null(),
+            sacl,
+        )
+    };
+    os_result(error).with_context(|| format!("set the integrity label of {}", path.display()))
 }
 
-impl Rule {
-    /// The access mask the ACE names. `Write` leaves out `FILE_DELETE_CHILD`,
-    /// which would let a folder's entries be deleted, or renamed, whatever
-    /// their own ACEs deny.
-    const fn mask(self) -> u32 {
-        match self {
-            Self::Write => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-            Self::DenyWrite => {
-                FILE_WRITE_DATA
-                    | FILE_APPEND_DATA
-                    | FILE_WRITE_EA
-                    | FILE_WRITE_ATTRIBUTES
-                    | DELETE
-                    | FILE_DELETE_CHILD
-                    | WRITE_DAC
-                    | WRITE_OWNER
-            }
-            Self::DenyDelete => DELETE,
-        }
+/// The integrity label `name` carries, as SDDL (`S:(ML;…)`, or empty).
+fn current_label(name: &[u16]) -> io::Result<String> {
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `name` is NUL-terminated; the descriptor is freed by `_owner`.
+    let error = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    let _owner = Local(descriptor);
+    os_result(error)?;
+    let mut text: *mut u16 = null_mut();
+    let mut length = 0;
+    // SAFETY: the descriptor was just read; `text` is freed by `_text`.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            LABEL_SECURITY_INFORMATION,
+            &raw mut text,
+            &raw mut length,
+        )
+    };
+    let _text = Local(text.cast());
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
     }
-
-    const fn allows(self) -> bool {
-        matches!(self, Self::Write)
-    }
-
-    /// Inheritance: folders pass `Write` and `DenyWrite` down; a file, and
-    /// `DenyDelete`, keep the ACE to themselves.
-    fn inheritance(self, path: &Path) -> ACE_FLAGS {
-        if self != Self::DenyDelete && path.is_dir() {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
-        } else {
-            NO_INHERITANCE
-        }
-    }
+    // SAFETY: the call wrote `length` UTF-16 units there, the NUL included.
+    let units = unsafe { std::slice::from_raw_parts(text, usize::try_from(length).unwrap_or(0)) };
+    Ok(String::from_utf16_lossy(units)
+        .trim_end_matches('\0')
+        .to_owned())
 }
 
-/// Give `path` the ACE `rule` describes for `sid`, unless it has it already.
-fn label(path: &Path, sid: &Sid, rule: Rule) -> anyhow::Result<()> {
-    let inheritance = rule.inheritance(path);
+/// Give `path` an ACE denying `sid` the access `mask`, for itself only,
+/// unless it has one already.
+fn deny(path: &Path, sid: &Sid, mask: u32) -> anyhow::Result<()> {
     let name = wide(path.as_os_str());
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -266,25 +378,27 @@ fn label(path: &Path, sid: &Sid, rule: Rule) -> anyhow::Result<()> {
     let _owner = Local(descriptor);
     os_result(error).with_context(|| format!("read the permissions of {}", path.display()))?;
     // SAFETY: `dacl` is the live DACL read above.
-    if unsafe { has_ace(dacl, sid, rule, inheritance) } {
+    if unsafe { denies(dacl, sid, mask) } {
         return Ok(());
     }
     let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: rule.mask(),
-        grfAccessMode: if rule.allows() {
-            GRANT_ACCESS
-        } else {
-            DENY_ACCESS
+        grfAccessPermissions: mask,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.0.cast(),
         },
-        grfInheritance: inheritance,
-        Trustee: trustee(sid),
     };
     let mut updated: *mut ACL = null_mut();
     // SAFETY: one entry naming a live SID, merged into the live DACL.
     let error = unsafe { SetEntriesInAclW(1, &raw const entry, dacl, &raw mut updated) };
     let _updated = Local(updated.cast());
     os_result(error).with_context(|| format!("build the permissions of {}", path.display()))?;
-    // SAFETY: as above. This also passes inheritable ACEs to what is beneath.
+    // SAFETY: as above.
     let error = unsafe {
         SetNamedSecurityInfoW(
             name.as_ptr(),
@@ -299,12 +413,12 @@ fn label(path: &Path, sid: &Sid, rule: Rule) -> anyhow::Result<()> {
     os_result(error).with_context(|| format!("set the permissions of {}", path.display()))
 }
 
-/// Whether `dacl` already holds, set on the object itself, the ACE `rule`
-/// describes for `sid`.
+/// Whether `dacl` holds, set on the object itself, an ACE denying `sid` at
+/// least `mask`.
 ///
 /// # Safety
 /// `dacl` is null or a valid ACL.
-unsafe fn has_ace(dacl: *const ACL, sid: &Sid, rule: Rule, inheritance: ACE_FLAGS) -> bool {
+unsafe fn denies(dacl: *const ACL, sid: &Sid, mask: u32) -> bool {
     if dacl.is_null() {
         return false;
     }
@@ -322,43 +436,23 @@ unsafe fn has_ace(dacl: *const ACL, sid: &Sid, rule: Rule, inheritance: ACE_FLAG
             AclSizeInformation,
         )
     };
-    if read == 0 {
-        return false;
-    }
-    let kind = if rule.allows() {
-        ACCESS_ALLOWED_ACE_TYPE
-    } else {
-        ACCESS_DENIED_ACE_TYPE
-    };
-    let mask = rule.mask();
-    (0..size.AceCount).any(|index| {
-        let mut ace: *mut core::ffi::c_void = null_mut();
-        // SAFETY: `index` is below the ACL's count.
-        if unsafe { GetAce(dacl, index, &raw mut ace) } == 0 {
-            return false;
-        }
-        // Allowed and denied ACEs share one layout: header, mask, SID.
-        // SAFETY: `GetAce` returned an ACE inside the ACL.
-        let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        let flags = ace.Header.AceFlags;
-        // SAFETY: the SID starts at `SidStart` and lies inside the ACE.
-        let same_sid = unsafe { EqualSid((&raw const ace.SidStart).cast_mut().cast(), sid.0) };
-        ace.Header.AceType == kind
-            && flags & INHERITED_ACE == 0
-            && u32::from(flags) & 0b11 == inheritance & 0b11
-            && ace.Mask & mask == mask
-            && same_sid != 0
-    })
-}
-
-fn trustee(sid: &Sid) -> TRUSTEE_W {
-    TRUSTEE_W {
-        pMultipleTrustee: null_mut(),
-        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-        TrusteeForm: TRUSTEE_IS_SID,
-        TrusteeType: TRUSTEE_IS_UNKNOWN,
-        ptstrName: sid.0.cast(),
-    }
+    read != 0
+        && (0..size.AceCount).any(|index| {
+            let mut ace: *mut core::ffi::c_void = null_mut();
+            // SAFETY: `index` is below the ACL's count.
+            if unsafe { GetAce(dacl, index, &raw mut ace) } == 0 {
+                return false;
+            }
+            // Allowed and denied ACEs share one layout: header, mask, SID.
+            // SAFETY: `GetAce` returned an ACE inside the ACL.
+            let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            // SAFETY: the SID starts at `SidStart` and lies inside the ACE.
+            let same = unsafe { EqualSid((&raw const ace.SidStart).cast_mut().cast(), sid.0) };
+            ace.Header.AceType == ACCESS_DENIED_ACE_TYPE
+                && ace.Header.AceFlags & INHERITED_ACE == 0
+                && ace.Mask & mask == mask
+                && same != 0
+        })
 }
 
 /// Become the step that launches the command when `args` are those of it;
@@ -374,13 +468,16 @@ pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
         return Err(io::Error::other("the sandbox's inner step takes a command"));
     };
     let code = launch(&program, args)?;
+    #[expect(
+        clippy::exit,
+        reason = "Windows has no exec: the step ends with the command's code, as one would"
+    )]
     std::process::exit(i32::from_ne_bytes(code.to_ne_bytes()))
 }
 
-/// Run `program` with `args` under the write-restricted token and wait for
-/// it; its exit code.
+/// Run `program` with `args` at Low integrity and wait for it; its exit code.
 fn launch(program: &OsStr, args: impl Iterator<Item = OsString>) -> io::Result<u32> {
-    let token = restricted_token()?;
+    let token = low_integrity_token()?;
     let job = kill_on_close_job()?;
     let mut line = Vec::new();
     push_quoted(&mut line, program);
@@ -443,106 +540,88 @@ fn launch(program: &OsStr, args: impl Iterator<Item = OsString>) -> io::Result<u
     }
     // The command ended by itself: what it left running keeps running, as it
     // would unconfined. Killing this step before now kills the job instead.
-    let mut keep = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    keep.BasicLimitInformation.LimitFlags = 0;
-    // SAFETY: the job is open and `keep` is the struct the class names.
-    unsafe {
-        SetInformationJobObject(
-            job.0,
-            JobObjectExtendedLimitInformation,
-            (&raw const keep).cast(),
-            u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                .unwrap_or(u32::MAX),
-        );
-    }
+    set_job_limits(&job, 0)?;
     Ok(code)
 }
 
-/// This process's token, restricted: writes need the sandbox SID, Everyone
-/// or the logon session too, and objects the command makes stay its own.
-fn restricted_token() -> io::Result<Handle> {
+/// This process's token without its administrator powers, at Low integrity.
+fn low_integrity_token() -> io::Result<Handle> {
     let mut own = Handle(null_mut());
     let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     // SAFETY: the pseudo handle of this process needs no closing.
     if unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut own.0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let sandbox = Sid::parse(SANDBOX_SID)?;
-    let everyone = Sid::parse(EVERYONE_SID)?;
+    // The user and every enabled group grant the second check what they
+    // grant the first; the sandbox SID adds the deny ACEs.
+    let user = token_information(&own, TokenUser)?;
     let groups = token_information(&own, TokenGroups)?;
-    // SAFETY: `TokenGroups` fills a `TOKEN_GROUPS` and its array.
-    let logon = unsafe {
+    let sandbox = Sid::parse(SANDBOX_SID)?;
+    // SAFETY: `TokenUser` fills a `TOKEN_USER`, `TokenGroups` a
+    // `TOKEN_GROUPS` and its array, both alive in their buffers.
+    let mut restricting: Vec<SID_AND_ATTRIBUTES> = unsafe {
+        let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let groups = &*groups.as_ptr().cast::<TOKEN_GROUPS>();
         let count = usize::try_from(groups.GroupCount).unwrap_or(0);
         std::slice::from_raw_parts(groups.Groups.as_ptr(), count)
             .iter()
-            .find(|group| group.Attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID)
+            .filter(|group| {
+                group.Attributes & SE_GROUP_ENABLED != 0
+                    && group.Attributes & (SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY) == 0
+            })
             .map(|group| group.Sid)
-    }
-    .ok_or_else(|| io::Error::other("this token names no logon session"))?;
-    let user = token_information(&own, TokenUser)?;
-    // SAFETY: `TokenUser` fills a `TOKEN_USER`.
-    let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-
-    let restricting = [sandbox.0, everyone.0, logon].map(|sid| SID_AND_ATTRIBUTES {
-        Sid: sid,
-        Attributes: 0,
-    });
+            .chain([user, sandbox.0])
+            .map(|sid| SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: 0,
+            })
+            .collect()
+    };
     let mut token = Handle(null_mut());
-    // SAFETY: the SIDs live until the call returns.
+    // SAFETY: the SIDs live in `user`, `groups` and `sandbox` until the call
+    // returns.
     let made = unsafe {
         CreateRestrictedToken(
             own.0,
-            WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE,
+            DISABLE_MAX_PRIVILEGE,
             0,
             null(),
             0,
             null(),
             u32::try_from(restricting.len()).unwrap_or(0),
-            restricting.as_ptr(),
+            restricting.as_mut_ptr(),
             &raw mut token.0,
         )
     };
     if made == 0 {
         return Err(io::Error::last_os_error());
     }
-
-    // Objects the command creates (its pipes, its named objects) get this
-    // DACL: without the sandbox SID in it, the command could not write them.
-    let system = Sid::parse("S-1-5-18")?;
-    let entries = [user, logon, sandbox.0, system.0].map(|sid| EXPLICIT_ACCESS_W {
-        grfAccessPermissions: GENERIC_ALL,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.cast(),
-        },
-    });
-    let mut dacl: *mut ACL = null_mut();
-    // SAFETY: the entries name live SIDs.
-    let error = unsafe {
-        SetEntriesInAclW(
-            u32::try_from(entries.len()).unwrap_or(0),
-            entries.as_ptr(),
-            null(),
-            &raw mut dacl,
-        )
+    let mut low: PSID = null_mut();
+    // SAFETY: the text is NUL-terminated; the SID is freed by `_low`.
+    let parsed = unsafe {
+        ConvertStringSidToSidW(wide(OsStr::new(LOW_INTEGRITY_SID)).as_ptr(), &raw mut low)
     };
-    let _dacl = Local(dacl.cast());
-    os_result(error)?;
-    let default = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
-    // SAFETY: the token is open with full access, and `default` is the struct
-    // the class names.
+    let _low = Local(low);
+    if parsed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let level = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: low,
+            Attributes: SE_GROUP_INTEGRITY,
+        },
+    };
+    // SAFETY: a valid SID follows the struct's size in the length.
+    let size = unsafe { GetLengthSid(low) }
+        .saturating_add(u32::try_from(std::mem::size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(0));
+    // SAFETY: the new token is open with full access; lowering a level needs
+    // no privilege.
     let set = unsafe {
         SetTokenInformation(
             token.0,
-            TokenDefaultDacl,
-            (&raw const default).cast(),
-            u32::try_from(std::mem::size_of::<TOKEN_DEFAULT_DACL>()).unwrap_or(u32::MAX),
+            TokenIntegrityLevel,
+            (&raw const level).cast(),
+            size,
         )
     };
     if set == 0 {
@@ -558,8 +637,13 @@ fn kill_on_close_job() -> io::Result<Handle> {
     if job.0.is_null() {
         return Err(io::Error::last_os_error());
     }
+    set_job_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    Ok(job)
+}
+
+fn set_job_limits(job: &Handle, flags: u32) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = flags;
     // SAFETY: the job is open and `limits` is the struct the class names.
     let set = unsafe {
         SetInformationJobObject(
@@ -573,7 +657,7 @@ fn kill_on_close_job() -> io::Result<Handle> {
     if set == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(job)
+    Ok(())
 }
 
 /// A token information class, read into a buffer of the size it needs.
@@ -597,6 +681,27 @@ fn token_information(token: &Handle, class: TOKEN_INFORMATION_CLASS) -> io::Resu
         return Err(io::Error::last_os_error());
     }
     Ok(buffer)
+}
+
+/// A SID parsed from its string form, freed on drop.
+struct Sid(PSID);
+
+impl Sid {
+    fn parse(text: &str) -> io::Result<Self> {
+        let mut sid: PSID = null_mut();
+        // SAFETY: the text is NUL-terminated; the SID is freed by `Drop`.
+        if unsafe { ConvertStringSidToSidW(wide(OsStr::new(text)).as_ptr(), &raw mut sid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: `ConvertStringSidToSidW` allocated it with `LocalAlloc`.
+        unsafe { LocalFree(self.0) };
+    }
 }
 
 /// Append `arg` to a command line, quoted the way `CommandLineToArgvW` and
@@ -649,27 +754,6 @@ fn os_result(error: u32) -> io::Result<()> {
     }
 }
 
-/// A SID parsed from its string form, freed on drop.
-struct Sid(PSID);
-
-impl Sid {
-    fn parse(text: &str) -> io::Result<Self> {
-        let mut sid: PSID = null_mut();
-        // SAFETY: the text is NUL-terminated; the SID is freed by `Drop`.
-        if unsafe { ConvertStringSidToSidW(wide(OsStr::new(text)).as_ptr(), &raw mut sid) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(sid))
-    }
-}
-
-impl Drop for Sid {
-    fn drop(&mut self) {
-        // SAFETY: `ConvertStringSidToSidW` allocated it with `LocalAlloc`.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
 /// Memory the system allocated with `LocalAlloc`, freed on drop.
 struct Local(*mut core::ffi::c_void);
 
@@ -711,7 +795,7 @@ mod tests {
         enter
     };
 
-    /// A folder under home, since the sandbox's temporary folder is writable.
+    /// A folder under home, which the sandbox leaves Medium.
     fn folder() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("sakanacode_sandbox_")
@@ -727,7 +811,13 @@ mod tests {
     async fn ps(policy: &Policy, cwd: &Path, script: &str) -> Output {
         super::super::command(policy, cwd, "powershell.exe")
             .unwrap()
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
             .output()
             .await
             .unwrap()
@@ -756,13 +846,23 @@ mod tests {
         assert!(resolve("no-such-program-sakanacode").is_err());
     }
 
+    #[test]
+    fn labels_are_set_once_and_read_back() {
+        let ws = folder();
+        label(ws.path(), Label::Writable).unwrap();
+        let read = current_label(&wide(ws.path().as_os_str())).unwrap();
+        assert!(read.contains("(ML;OICI;NW;;;LW)"), "{read}");
+        // A second time finds it and changes nothing.
+        label(ws.path(), Label::Writable).unwrap();
+    }
+
     #[tokio::test]
-    async fn backend_names_the_restricted_token() {
+    async fn backend_names_the_low_integrity_level() {
         let ws = folder();
         let backend = super::super::backend(&ws_policy(ws.path()), ws.path())
             .await
             .unwrap();
-        assert!(backend.starts_with("restricted token"), "{backend}");
+        assert!(backend.starts_with("Low integrity level"), "{backend}");
     }
 
     #[tokio::test]
@@ -785,6 +885,32 @@ mod tests {
             "{out:?}"
         );
         assert!(!outside.path().join("out.txt").exists(), "{out:?}");
+        let _ = std::fs::remove_file(
+            std::env::temp_dir()
+                .join(TEMP_SUBDIR)
+                .join("sakanacode_probe.txt"),
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_outside_can_be_deleted_or_renamed() {
+        let (ws, outside) = (folder(), folder());
+        std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        std::fs::write(outside.path().join("stay.txt"), "stay").unwrap();
+        std::fs::write(ws.path().join("gone.txt"), "gone").unwrap();
+        let script = format!(
+            "[IO.File]::Delete('{keep}'); \
+             Rename-Item -LiteralPath '{stay}' moved.txt; \
+             [IO.File]::Delete('{gone}')",
+            keep = outside.path().join("keep.txt").display(),
+            stay = outside.path().join("stay.txt").display(),
+            gone = ws.path().join("gone.txt").display(),
+        );
+        let out = ps(&ws_policy(ws.path()), ws.path(), &script).await;
+        assert!(outside.path().join("keep.txt").exists(), "{out:?}");
+        assert!(outside.path().join("stay.txt").exists(), "{out:?}");
+        // Inside the workspace, deletes work.
+        assert!(!ws.path().join("gone.txt").exists(), "{out:?}");
     }
 
     #[tokio::test]
@@ -814,26 +940,58 @@ mod tests {
     #[tokio::test]
     async fn trap_files_stay_unwritable_and_git_stays_put() {
         let ws = folder();
-        let hooks = ws.path().join(".git").join("hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(ws.path().join(".git").join("config"), "[core]\n").unwrap();
+        let git = ws.path().join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        std::fs::write(git.join("config"), "[core]\n").unwrap();
         let script = format!(
             "Set-Content -LiteralPath '{hook}' evil; \
              Add-Content -LiteralPath '{config}' evil; \
              Rename-Item -LiteralPath '{git}' moved; \
              Set-Content -LiteralPath '{head}' ref",
-            hook = hooks.join("pre-commit").display(),
-            config = ws.path().join(".git").join("config").display(),
-            git = ws.path().join(".git").display(),
-            head = ws.path().join(".git").join("HEAD").display(),
+            hook = git.join("hooks").join("pre-commit").display(),
+            config = git.join("config").display(),
+            git = git.display(),
+            head = git.join("HEAD").display(),
         );
         let out = ps(&ws_policy(ws.path()), ws.path(), &script).await;
-        assert!(!hooks.join("pre-commit").exists(), "{out:?}");
-        let config = std::fs::read_to_string(ws.path().join(".git").join("config")).unwrap();
-        assert_eq!(config, "[core]\n", "{out:?}");
-        assert!(ws.path().join(".git").is_dir(), "{out:?}");
+        assert!(git.is_dir(), "{out:?}");
+        assert!(!git.join("hooks").join("pre-commit").exists(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(git.join("config")).unwrap(),
+            "[core]\n",
+            "{out:?}"
+        );
         // The rest of `.git` stays writable: git itself writes there.
-        assert!(ws.path().join(".git").join("HEAD").exists(), "{out:?}");
+        assert!(git.join("HEAD").exists(), "{out:?}");
+    }
+
+    /// git writes `.git` (the index, objects, refs) all the time; the labels
+    /// that keep `.git` in place must not stop it.
+    #[tokio::test]
+    async fn git_commits_inside_the_workspace() {
+        let ws = folder();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(ws.path())
+            .status();
+        if !init.is_ok_and(|status| status.success()) {
+            return; // No git on this host.
+        }
+        std::fs::write(ws.path().join("a.txt"), "a").unwrap();
+        let script = "git add a.txt; \
+             git -c user.name=t -c user.email=t@example.com commit -q -m first; \
+             exit $LASTEXITCODE";
+        let out = ps(&ws_policy(ws.path()), ws.path(), script).await;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let log = std::process::Command::new("git")
+            .args(["log", "--oneline"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&log.stdout).contains("first"),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -841,6 +999,19 @@ mod tests {
         let ws = folder();
         let out = ps(&ws_policy(ws.path()), ws.path(), "exit 7").await;
         assert_eq!(out.status.code(), Some(7), "{out:?}");
+    }
+
+    #[test]
+    fn home_and_drive_roots_are_refused_as_workspaces() {
+        let home = dirs::home_dir().unwrap();
+        for root in [home.clone(), PathBuf::from(r"C:\")] {
+            let refused =
+                confine(&ws_policy(&root), Some(&home), &root, "powershell.exe").unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("every low-integrity program"),
+                "{refused:#}"
+            );
+        }
     }
 
     #[test]
