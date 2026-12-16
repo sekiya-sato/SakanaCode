@@ -31,3 +31,5 @@ target/
 # agent session artifacts
 .sakana/
 .serena/
+# machine-specific agent instructions (see AGENTS.md)
+AGENTS_Local.md
