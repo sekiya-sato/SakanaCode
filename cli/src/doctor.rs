@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 //! `sakana doctor` — the effective configuration and auth state, as a
 //! preflight check.
 
@@ -8,6 +10,13 @@ use sakanacode_core::providers;
 
 use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
+
+/// The shell tool a confined mode refuses when the sandbox cannot run: the
+/// PowerShell tool takes the place of `bash` on Windows.
+#[cfg(not(windows))]
+const SHELL_TOOL: &str = "bash";
+#[cfg(windows)]
+const SHELL_TOOL: &str = "powershell";
 
 /// Report the EFFECTIVE configuration (after env resolution and the
 /// permission flags) and whether a usable API key exists. Prints to stdout and
@@ -78,13 +87,13 @@ pub async fn run(
             println!("             and writable, including keys and credentials");
         }
     }
-    // Confined modes refuse every `bash` call on a host that cannot confine it.
+    // Confined modes refuse every shell call on a host that cannot confine it.
     if mode != PermissionMode::FullAccess {
         let policy = spawn::policy_for(mode, cwd, allow_network);
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
             Ok(backend) => println!("             enforced by {backend}"),
             Err(e) => println!(
-                "             UNAVAILABLE — {e:#}; `bash` is refused (--yolo runs it unconfined)"
+                "             UNAVAILABLE — {e:#}; `{SHELL_TOOL}` is refused (--yolo runs it unconfined)"
             ),
         }
     }
