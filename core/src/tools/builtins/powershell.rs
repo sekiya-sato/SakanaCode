@@ -1,5 +1,6 @@
-//! `@std/powershell` — Windows shell execution. Windows has no process sandbox,
-//! so confined permission modes must refuse execution rather than run unsandboxed.
+//! `@std/powershell` — Windows shell execution. Confined permission modes run
+//! the shell through `crate::sandbox` (Low integrity, see `sandbox::windows`);
+//! where it cannot confine, it refuses rather than run unsandboxed.
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ impl BuiltinModule for PowerShellModule {
         ModuleSpec::new(
             "@std/powershell",
             "PowerShell",
-            "Run Windows PowerShell commands (requires Full Access; Windows has no process sandbox).",
+            "Run Windows PowerShell commands (writes confined to the workspace outside Full Access).",
             true,
         )
     }
@@ -42,7 +43,7 @@ impl BuiltinModule for PowerShellModule {
 
 define_tool!(
     name = "powershell",
-    description = "Run a Windows PowerShell command and return its stdout/stderr and exit code. Requires Full Access: Windows has no process sandbox, so Read Only and Workspace Write cannot execute commands.",
+    description = "Run a Windows PowerShell command and return its stdout/stderr and exit code. Where coreutils are installed, ls, cp, mv, rm, cat, sort, tee, sleep, rmdir and pwd run those programs (GNU options) instead of the PowerShell aliases. Outside Full Access the command runs at Low integrity: it can write only in the workspace and its TEMP, and Remove-Item can fail there for folders under the user profile, so delete with rm or [IO.File]::Delete.",
     args = {
         command: String => ( type = "string", description = "PowerShell script to execute (not Bash syntax)." ),
         workdir: Option<String> => (
@@ -67,7 +68,8 @@ define_tool!(
         // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
         // scripts survive the Windows process command-line quoting intact.
         let script = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}\n{}",
+            coreutils_prelude(),
             args.command
         );
         let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -126,6 +128,28 @@ define_tool!(
     }
 );
 
+/// Aliases that shadow coreutils programs of the same name, which models
+/// call with Unix options (`ls -la`, `cp -r`, `rm -rf`).
+const COREUTILS_ALIASES: &[&str] = &[
+    "ls", "cp", "mv", "rm", "cat", "sort", "tee", "sleep", "rmdir", "pwd",
+];
+
+/// Removes each of [`COREUTILS_ALIASES`] whose program is on `PATH`, so the
+/// name runs the program; without coreutils the aliases stay. Progress
+/// records are off: without a console they reach stderr as CLIXML.
+fn coreutils_prelude() -> String {
+    let names: Vec<String> = COREUTILS_ALIASES
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect();
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'; foreach ($n in {}) {{ \
+         if (Get-Command \"$n.exe\" -CommandType Application -ErrorAction SilentlyContinue) {{ \
+         Remove-Item \"Alias:$n\" -Force -ErrorAction SilentlyContinue }} }}",
+        names.join(",")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::{cwd, nocancel, nopolicy, tool_args};
@@ -149,18 +173,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confined_modes_fail_closed() {
+    async fn coreutils_replace_the_aliases_when_installed() {
+        let output = run(
+            "if (Get-Command ls.exe -CommandType Application -ErrorAction SilentlyContinue) \
+             { (Get-Command ls).CommandType } else { 'Application' }",
+            &nopolicy(),
+        )
+        .await
+        .unwrap();
+        assert!(output.output.contains("Application"), "{}", output.output);
+    }
+
+    #[tokio::test]
+    async fn without_the_network_confined_modes_fail_closed() {
         for policy in [Policy::read_only([cwd()]), Policy::workspace_write([cwd()])] {
             let error = run("Write-Output 'should not execute'", &policy)
                 .await
                 .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("this permission mode needs a kernel sandbox"),
-                "{error:#}"
-            );
+            assert!(error.to_string().contains("network"), "{error:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_write_runs_confined() {
+        let ws = tempfile::Builder::new()
+            .prefix("sakanacode_ps_")
+            .tempdir_in(dirs::home_dir().unwrap())
+            .unwrap();
+        let outside = tempfile::Builder::new()
+            .prefix("sakanacode_ps_")
+            .tempdir_in(dirs::home_dir().unwrap())
+            .unwrap();
+        let policy = Policy::workspace_write([ws.path().to_owned()]).allow_network(true);
+        let command = format!(
+            "Set-Content in.txt a; Set-Content -LiteralPath '{}' b",
+            outside.path().join("out.txt").display()
+        );
+        let args = serde_json::json!({ "command": command }).to_string();
+        let output = powershell(tool_args(
+            &args,
+            ws.path(),
+            &policy,
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert!(ws.path().join("in.txt").exists(), "{}", output.output);
+        assert!(
+            !outside.path().join("out.txt").exists(),
+            "{}",
+            output.output
+        );
     }
 
     #[tokio::test]
