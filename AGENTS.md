@@ -1,3 +1,8 @@
+# Local instructions
+
+If `AGENTS_Local.md` exists next to this file, read it and follow it too: it
+holds machine-specific instructions and is not committed.
+
 # Project layout
 
 - `core/` — Frontend-agnostic agent library used by the CLI and the
