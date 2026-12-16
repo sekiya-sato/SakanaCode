@@ -1,0 +1,61 @@
+name: Windows
+
+# Builds core and the CLI on Windows and runs the tests that cover what is
+# Windows-only: the Low-integrity sandbox, the PowerShell tool and the
+# session lock. The rest of the suite still assumes Unix paths in places, so
+# it is not run here yet.
+
+on:
+  push:
+    branches: [ "main", "windows-support" ]
+  pull_request:
+    branches: [ "main", "windows-support" ]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    # `core/embedded_wasm/*`, `core/protocol` and `sdk/rust/protocol` are
+    # symlinks; without this Git for Windows checks them out as text files.
+    - name: Check out symlinks as symlinks
+      run: git config --global core.symlinks true
+    - uses: actions/checkout@v7
+    - name: Check the embedded modules are links
+      run: |
+        $link = (Get-Item core/embedded_wasm/edit_file.wasm).LinkType
+        if ($link -ne 'SymbolicLink') { throw "core/embedded_wasm is not linked: '$link'" }
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          core
+          cli
+        save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/windows-support' }}
+    - name: Build core
+      run: cargo build --manifest-path core/Cargo.toml
+    - name: Build the CLI
+      run: cargo build --manifest-path cli/Cargo.toml
+    - name: Test the Windows sandbox, PowerShell tool and session lock
+      run: cargo test --manifest-path core/Cargo.toml --lib -- sandbox::windows tools::builtins::powershell transcript
+    - name: Embed modules from a drive-letter path list
+      env:
+        SAKANA_CODE_BUILD_EMBED_MODULES: ${{ runner.temp }}\embed_a;${{ runner.temp }}\embed_b
+      run: |
+        New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\embed_a", "$env:RUNNER_TEMP\embed_b" | Out-Null
+        cargo build --manifest-path core/Cargo.toml
+    - name: Doctor
+      run: cargo run --manifest-path cli/Cargo.toml -- doctor
+      env:
+        SAKANA_HOME: ${{ runner.temp }}\sakana-home
