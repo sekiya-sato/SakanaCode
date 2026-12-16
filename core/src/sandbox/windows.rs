@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 //! Windows backend: the command runs at Low integrity, and the policy's write
 //! rules are integrity labels.
 //!

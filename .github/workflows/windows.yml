@@ -1,3 +1,5 @@
+# Modified by sekiya-sato.
+# Based on Sakana Code, licensed under Apache-2.0.
 name: Windows
 
 # Builds core and the CLI on Windows and runs the tests that cover what is

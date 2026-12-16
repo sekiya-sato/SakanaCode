@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;

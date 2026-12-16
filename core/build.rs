@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;

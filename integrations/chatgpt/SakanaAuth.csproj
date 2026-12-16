@@ -1,3 +1,5 @@
+<!-- Modified by sekiya-sato. -->
+<!-- Based on Sakana Code, licensed under Apache-2.0. -->
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>

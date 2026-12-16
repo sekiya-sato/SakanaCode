@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;

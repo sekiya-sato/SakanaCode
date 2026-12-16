@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 //! Kernel sandbox for the processes the agent spawns (`bash`): one backend per
 //! OS, each enforcing the OS-neutral path rules of [`Policy`]. Every OS choice
 //! lives in this file.

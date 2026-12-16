@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 //! Append-only JSONL transcript.
 //!
 //! One file per session under `<cwd>/.sakana/sessions/<id>.jsonl`. Every

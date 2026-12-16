@@ -1,3 +1,5 @@
+// Modified by sekiya-sato.
+// Based on Sakana Code, licensed under Apache-2.0.
 //! `@std/powershell` — Windows shell execution. Confined permission modes run
 //! the shell through `crate::sandbox` (Low integrity, see `sandbox::windows`);
 //! where it cannot confine, it refuses rather than run unsandboxed.
