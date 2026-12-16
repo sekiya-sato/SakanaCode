@@ -68,6 +68,37 @@ cargo install sakanacode
 
 See [cli/README.md](cli/README.md).
 
+### Windows 11 (build from source)
+
+There is no Windows installer yet. You need:
+
+- Rust with the MSVC toolchain (`rustup`, plus Visual Studio Build Tools with
+  "Desktop development with C++").
+- Git for Windows, with symbolic links on: turn on Developer Mode
+  (Settings → System → For developers) and run
+  `git config --global core.symlinks true` **before** cloning.
+  `core/embedded_wasm/` holds links to the prebuilt modules in `std_modules/`;
+  without links, the build cannot embed them.
+- Optional: [uutils coreutils](https://github.com/uutils/coreutils) on `PATH`.
+  The PowerShell tool then runs `ls`, `cp`, `rm` and friends as those programs
+  (GNU options) instead of the PowerShell aliases.
+
+```powershell
+git clone https://github.com/<you>/SakanaCode; cd SakanaCode
+(Get-Item core\embedded_wasm\edit_file.wasm).LinkType   # SymbolicLink
+cargo build --release --manifest-path cli/Cargo.toml
+.\cli\target\release\sakana.exe login    # yourself, in your own PowerShell
+.\cli\target\release\sakana.exe doctor
+```
+
+The API key goes to Windows Credential Manager; see the
+[User Guide](docs/USER_GUIDE.md#windows) for signing in safely. Outside Full
+Access, shell commands run at Low integrity: they can write only inside the
+workspace (where `.git/hooks`, `.git/config` and the like stay protected) and
+their own temporary folder, but reads are not confined, and the network must
+be allowed (`sakana doctor` reports what is enforced). Open a project folder,
+not your home folder: the sandbox refuses to make home writable.
+
 ### Desktop app from official releases (macOS)
 
 For official desktop app builds based on this core, see <https://sakana.ai/code>.

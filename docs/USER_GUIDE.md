@@ -223,6 +223,8 @@ Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protect
 
 If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
+On Windows, shell commands (PowerShell) run at Low integrity, and the workspace and a temporary folder of their own (`%TEMP%\sakanacode-sandbox`) are labelled writable at that level. Commands cannot write, delete, or rename anything else; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` stay protected when they exist, and `.git` cannot be moved. This is weaker than on macOS and Linux, and a warning is displayed in the TUI at startup: reads are not confined (credential files included), protected files that do not exist yet can be created, other Low-integrity programs can also write the workspace, and `--deny-network` cannot be enforced, so with it shell commands are refused. The labels stay on the workspace after the session. Home itself, or a drive root, is refused as a workspace.
+
 Run `sakana doctor` to check the active sandbox configuration.
 
 ---
