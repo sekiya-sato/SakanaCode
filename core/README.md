@@ -113,9 +113,10 @@ running turn to stop.
 | `SAKANA_REASONING_EFFORT` | Default reasoning effort. |
 | `SAKANA_MAX_RETRIES` | Overrides the default retry budget. |
 
-When building the core, `SAKANA_CODE_BUILD_EMBED_MODULES` (directories
-separated like `PATH`: `:` on Unix, `;` on Windows) adds prebuilt components to the embedded set; relative paths
-resolve from the `core/` crate root, and absolute paths are used as they are.
+**Windows fork change.** When building the core, `SAKANA_CODE_BUILD_EMBED_MODULES`
+adds prebuilt components to the embedded set. The directory separator follows
+`PATH` (`:` on Unix and `;` on Windows). Relative paths resolve from the
+`core/` crate root, and absolute paths are used as they are.
 
 ## Embedded modules
 

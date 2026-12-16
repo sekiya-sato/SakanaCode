@@ -1,5 +1,7 @@
 # Windows 版 Sakana Code の認証
 
+この認証ランチャーは Windows フォークで追加しました。
+
 .NET 10 とビルド済みの `cli\target\release\sakana.exe` が必要です。リポジトリ直下の PowerShell で実行します。
 
 ```powershell
