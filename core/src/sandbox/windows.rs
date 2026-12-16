@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use tokio::process::Command;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -63,6 +64,8 @@ use windows_sys::Win32::Security::Authorization::{
     NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
     TRUSTEE_W,
 };
+use windows_sys::Win32::Security::Authorization::{ACCESS_MODE, GRANT_ACCESS};
+use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateRestrictedToken, EqualSid, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorSacl, GetTokenInformation, SetTokenInformation, TokenGroups,
@@ -72,7 +75,7 @@ use windows_sys::Win32::Security::{
     TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD, WRITE_OWNER};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -106,7 +109,9 @@ const SE_GROUP_ENABLED: u32 = 0x4;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 const SE_GROUP_INTEGRITY: u32 = 0x20;
 
-/// `ACE_HEADER` values: an access-denied ACE, and one inherited from above.
+/// `ACE_HEADER` values: access-allowed and access-denied ACEs, and one
+/// inherited from above.
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const INHERITED_ACE: u8 = 0x10;
 
@@ -302,7 +307,7 @@ fn label(path: &Path, label: Label) -> anyhow::Result<()> {
         return Err(io::Error::last_os_error()).context("build an integrity label");
     }
     // SAFETY: `name` is NUL-terminated and `sacl` lives in `descriptor`.
-    let error = unsafe {
+    let set = || unsafe {
         SetNamedSecurityInfoW(
             name.as_ptr(),
             SE_FILE_OBJECT,
@@ -313,6 +318,29 @@ fn label(path: &Path, label: Label) -> anyhow::Result<()> {
             sacl,
         )
     };
+    let mut error = set();
+    // Labelling takes `WRITE_OWNER`, which "Modify" lacks: a folder made
+    // under a drive's root (`C:\work`) usually grants its owner no more. The
+    // owner may always change the permissions, so it grants itself that
+    // right, for the folder and what it holds, and tries again.
+    if error == ERROR_ACCESS_DENIED {
+        let user = current_user().context("read this process's user")?;
+        add_ace(
+            path,
+            user.sid(),
+            WRITE_OWNER,
+            GRANT_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )
+        .with_context(|| {
+            format!(
+                "set the integrity label of {}: access is denied, and granting this user \
+                 the right to set it failed too; grant yourself Full Control there",
+                path.display()
+            )
+        })?;
+        error = set();
+    }
     os_result(error).with_context(|| format!("set the integrity label of {}", path.display()))
 }
 
@@ -360,6 +388,18 @@ fn current_label(name: &[u16]) -> io::Result<String> {
 /// Give `path` an ACE denying `sid` the access `mask`, for itself only,
 /// unless it has one already.
 fn deny(path: &Path, sid: &Sid, mask: u32) -> anyhow::Result<()> {
+    add_ace(path, sid.0, mask, DENY_ACCESS, NO_INHERITANCE)
+}
+
+/// Give `path` an ACE that grants or denies (`mode`) `sid` the access
+/// `mask`, unless it has one set on itself already.
+fn add_ace(
+    path: &Path,
+    sid: PSID,
+    mask: u32,
+    mode: ACCESS_MODE,
+    inheritance: u32,
+) -> anyhow::Result<()> {
     let name = wide(path.as_os_str());
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -379,20 +419,25 @@ fn deny(path: &Path, sid: &Sid, mask: u32) -> anyhow::Result<()> {
     };
     let _owner = Local(descriptor);
     os_result(error).with_context(|| format!("read the permissions of {}", path.display()))?;
-    // SAFETY: `dacl` is the live DACL read above.
-    if unsafe { denies(dacl, sid, mask) } {
+    let kind = if mode == DENY_ACCESS {
+        ACCESS_DENIED_ACE_TYPE
+    } else {
+        ACCESS_ALLOWED_ACE_TYPE
+    };
+    // SAFETY: `dacl` is the live DACL read above, and `sid` a live SID.
+    if unsafe { holds(dacl, kind, sid, mask) } {
         return Ok(());
     }
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: mask,
-        grfAccessMode: DENY_ACCESS,
-        grfInheritance: NO_INHERITANCE,
+        grfAccessMode: mode,
+        grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.0.cast(),
+            ptstrName: sid.cast(),
         },
     };
     let mut updated: *mut ACL = null_mut();
@@ -415,12 +460,12 @@ fn deny(path: &Path, sid: &Sid, mask: u32) -> anyhow::Result<()> {
     os_result(error).with_context(|| format!("set the permissions of {}", path.display()))
 }
 
-/// Whether `dacl` holds, set on the object itself, an ACE denying `sid` at
-/// least `mask`.
+/// Whether `dacl` holds, set on the object itself, an ACE of type `kind`
+/// for `sid` with at least `mask`.
 ///
 /// # Safety
-/// `dacl` is null or a valid ACL.
-unsafe fn denies(dacl: *const ACL, sid: &Sid, mask: u32) -> bool {
+/// `dacl` is null or a valid ACL, and `sid` a valid SID.
+unsafe fn holds(dacl: *const ACL, kind: u8, sid: PSID, mask: u32) -> bool {
     if dacl.is_null() {
         return false;
     }
@@ -449,8 +494,8 @@ unsafe fn denies(dacl: *const ACL, sid: &Sid, mask: u32) -> bool {
             // SAFETY: `GetAce` returned an ACE inside the ACL.
             let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
             // SAFETY: the SID starts at `SidStart` and lies inside the ACE.
-            let same = unsafe { EqualSid((&raw const ace.SidStart).cast_mut().cast(), sid.0) };
-            ace.Header.AceType == ACCESS_DENIED_ACE_TYPE
+            let same = unsafe { EqualSid((&raw const ace.SidStart).cast_mut().cast(), sid) };
+            ace.Header.AceType == kind
                 && ace.Header.AceFlags & INHERITED_ACE == 0
                 && ace.Mask & mask == mask
                 && same != 0
@@ -662,6 +707,25 @@ fn set_job_limits(job: &Handle, flags: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// This process's user, as `TokenUser` reads it.
+struct User(Vec<u64>);
+
+impl User {
+    fn sid(&self) -> PSID {
+        // SAFETY: the buffer holds the `TOKEN_USER` that `TokenUser` wrote.
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+fn current_user() -> io::Result<User> {
+    let mut own = Handle(null_mut());
+    // SAFETY: the pseudo handle of this process needs no closing.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut own.0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    token_information(&own, TokenUser).map(User)
+}
+
 /// A token information class, read into a buffer of the size it needs.
 fn token_information(token: &Handle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut needed = 0;
@@ -856,6 +920,35 @@ mod tests {
         assert!(read.contains("(ML;OICI;NW;;;LW)"), "{read}");
         // A second time finds it and changes nothing.
         label(ws.path(), Label::Writable).unwrap();
+    }
+
+    /// A folder made under a drive's root grants its owner only "Modify",
+    /// which cannot set a label; the sandbox grants itself `WRITE_OWNER`.
+    #[tokio::test]
+    async fn a_workspace_that_grants_only_modify_is_labelled() {
+        let ws = folder();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src").join("main.rs"), "fn main() {}").unwrap();
+        // Authenticated Users: Modify, and SYSTEM: Full Control, as `C:\` gives;
+        // what the folder holds inherits them.
+        let icacls = std::process::Command::new("icacls")
+            .arg(ws.path())
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-11:(OI)(CI)M",
+                "*S-1-5-18:(OI)(CI)F",
+                "/Q",
+            ])
+            .status()
+            .unwrap();
+        assert!(icacls.success());
+        let name = wide(ws.path().as_os_str());
+        let script = "Set-Content -LiteralPath src\\new.rs x";
+        let out = ps(&ws_policy(ws.path()), ws.path(), script).await;
+        assert!(ws.path().join("src").join("new.rs").exists(), "{out:?}");
+        let read = current_label(&name).unwrap();
+        assert!(read.contains("(ML;OICI;NW;;;LW)"), "{read}");
     }
 
     #[tokio::test]
