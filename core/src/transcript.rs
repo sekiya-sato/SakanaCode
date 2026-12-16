@@ -280,7 +280,7 @@ impl Transcript {
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         let path = session_file_path(cwd, session_id);
         let mut in_use = false;
-        let file = init_file(&path).and_then(|file| match file.try_lock() {
+        let file = init_file(&path).and_then(|file| match try_lock(&file) {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 in_use = true;
@@ -724,12 +724,73 @@ fn init_file(path: &Path) -> Option<File> {
             return None;
         }
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
+    // Windows locks with `LockFileEx`, which needs read or write access: an
+    // append-only handle fails `try_lock` with "access denied". Unix `flock`
+    // needs neither, so the handle there stays append-only.
+    match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(cfg!(windows))
+        .open(path)
+    {
         Ok(file) => Some(file),
         Err(e) => {
             eprintln!("sakanacode: transcript open {}: {e}", path.display());
             None
         }
+    }
+}
+
+/// Take the session's exclusive lock without waiting.
+#[cfg(not(windows))]
+fn try_lock(file: &File) -> Result<(), std::fs::TryLockError> {
+    file.try_lock()
+}
+
+/// Windows locks are mandatory: `File::try_lock` covers the whole file, after
+/// which even this process cannot read the transcript through another handle
+/// (`ERROR_LOCK_VIOLATION`). Lock one byte far past any data instead, as
+/// SQLite does: a second writer is still shut out, and reads and appends are
+/// left alone. Closing the handle releases it.
+#[cfg(windows)]
+fn try_lock(file: &File) -> Result<(), std::fs::TryLockError> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // SAFETY: `OVERLAPPED` is plain data, valid all-zero.
+    let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
+    at.Anonymous.Anonymous.Offset = u32::MAX - 1;
+    at.Anonymous.Anonymous.OffsetHigh = u32::MAX;
+    // SAFETY: the handle is open for as long as `file` is borrowed, and `at`
+    // outlives the call; FAIL_IMMEDIATELY on a synchronous handle returns
+    // without keeping `at`.
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &raw mut at,
+        )
+    };
+    if locked != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok())
+        == Some(ERROR_LOCK_VIOLATION)
+    {
+        Err(std::fs::TryLockError::WouldBlock)
+    } else {
+        Err(std::fs::TryLockError::Error(error))
     }
 }
 
