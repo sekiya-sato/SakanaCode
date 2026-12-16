@@ -57,7 +57,9 @@ jobs:
       run: |
         New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\embed_a", "$env:RUNNER_TEMP\embed_b" | Out-Null
         cargo build --manifest-path core/Cargo.toml
+    # doctor exits non-zero without an API key; a dummy one is never sent.
     - name: Doctor
       run: cargo run --manifest-path cli/Cargo.toml -- doctor
       env:
         SAKANA_HOME: ${{ runner.temp }}\sakana-home
+        SAKANA_API_KEY: dummy-key-for-doctor
