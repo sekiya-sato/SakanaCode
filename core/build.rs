@@ -36,10 +36,11 @@ fn embed_modules() {
     // An extra directory of prebuilt components, used by builds that bundle
     // modules the repository does not carry.
     println!("cargo:rerun-if-env-changed=SAKANA_CODE_BUILD_EMBED_MODULES");
+    // Separated like PATH on the building host: `:` on Unix, `;` on Windows,
+    // where `:` follows each drive letter.
     if let Ok(paths) = env::var("SAKANA_CODE_BUILD_EMBED_MODULES") {
-        for module_path in paths
-            .split(':')
-            .map(str::trim)
+        for module_path in env::split_paths(&paths)
+            .filter_map(|path| path.to_str().map(|path| path.trim().to_owned()))
             .filter(|path| !path.is_empty())
         {
             // An absolute path replaces the base; a relative one uses the crate root.
