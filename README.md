@@ -14,9 +14,7 @@
 
 sekiya-sato による [Sakana Code](https://github.com/SakanaAI/SakanaCode) の Windows 対応フォークです。ライセンスは Apache-2.0 です。
 
-- [Windows 11 のビルド手順](#windows-11-build-from-source)。MSVC での CLI ビルド、Windows 資格情報マネージャー、PowerShell の実行制限を追加しました。
-- [Windows の認証ランチャー](integrations/chatgpt/README.md)。Sakana AI API キーと Sign in with ChatGPT を選択・切り替えできます。ChatGPT のブラウザ認証は自動コールバックと認可後 URL の貼り付けに対応します。
-- [core の埋め込みモジュール設定](core/README.md#environment-variables-excerpt)。追加モジュールのパス区切りを Windows に対応させました。
+Windows 版 CLI のビルド、PowerShell の実行制限、Sakana AI と ChatGPT の認証切り替えに対応しています。変更点と手順は [Windows フォークの README](README_WINDOWS.md) にまとめています。
 
 このフォークの動作は保証されません。
 
@@ -70,39 +68,7 @@ See [cli/README.md](cli/README.md).
 
 ### Windows 11 (build from source)
 
-> This section describes the Windows support added in this fork.
-
-There is no Windows installer yet. You need:
-
-- Rust with the MSVC toolchain (`rustup`, plus Visual Studio Build Tools with
-  "Desktop development with C++").
-- Git for Windows, with symbolic links on: turn on Developer Mode
-  (Settings → System → For developers) and run
-  `git config --global core.symlinks true` **before** cloning.
-  `core/embedded_wasm/` holds links to the prebuilt modules in `std_modules/`;
-  without links, the build cannot embed them.
-- Optional: [uutils coreutils](https://github.com/uutils/coreutils) on `PATH`.
-  The PowerShell tool then runs `ls`, `cp`, `rm` and friends as those programs
-  (GNU options) instead of the PowerShell aliases.
-
-```powershell
-git clone https://github.com/<you>/SakanaCode; cd SakanaCode
-(Get-Item core\embedded_wasm\edit_file.wasm).LinkType   # SymbolicLink
-cargo build --release --manifest-path cli/Cargo.toml
-.\cli\target\release\sakana.exe login    # yourself, in your own PowerShell
-.\cli\target\release\sakana.exe doctor
-```
-
-The API key goes to Windows Credential Manager; see the
-[User Guide](docs/USER_GUIDE.md#windows) for signing in safely. Outside Full
-Access, shell commands run at Low integrity: they can write only inside the
-workspace (where `.git/hooks`, `.git/config` and the like stay protected) and
-their own temporary folder, but reads are not confined, and the network must
-be allowed (`sakana doctor` reports what is enforced). Open a project folder,
-not your home folder: the sandbox refuses to make home writable.
-
-To choose or switch between a Sakana AI API key and Sign in with ChatGPT,
-see the [Windows authentication launcher](integrations/chatgpt/README.md).
+See [Building and using the Windows CLI](README_WINDOWS.md).
 
 ### Desktop app from official releases (macOS)
 
