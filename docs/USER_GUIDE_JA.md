@@ -135,6 +135,26 @@ sakana doctor            # 設定、認証状態、サンドボックス対応�
 sakana logout            # 保存されている API キーを削除
 ```
 
+#### Windows
+
+Windows 用のインストーラーはまだないため、ソースからビルドします（リポジトリの
+`README.md` を参照）。Windows 版は API キーを必ず Windows の資格情報マネージャー
+（ユーザーごとに暗号化）に保存し、平文のファイルには保存しません。
+
+サインインは、自分で開いた PowerShell で自分で実行してください。AI エージェントに
+`sakana login` を実行させたり、チャットにキーを貼ったりしないでください。キーが
+会話ログに残ります。
+
+```powershell
+.\cli\target\release\sakana.exe login    # ブラウザでサインイン（キーの貼り付け不要）
+.\cli\target\release\sakana.exe doctor   # 「api key  found (login)」と出れば完了
+```
+
+`login --manual` では貼り付けたキーが画面にそのまま表示されます。周りに人がいないか、
+画面を録画していないかを確かめ、終わったら `Clear-History` と `cls` を実行してください。
+`setx SAKANA_API_KEY` でキーを永続的に設定するのは避けてください。レジストリに平文で
+残り、すべてのプロセスの環境変数に引き継がれます。
+
 ### セッションの開始と再開
 
 ```sh

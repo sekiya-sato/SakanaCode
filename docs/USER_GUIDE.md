@@ -135,6 +135,26 @@ sakana doctor            # Verify configuration, credentials, and sandbox suppor
 sakana logout            # Remove stored API key
 ```
 
+#### Windows
+
+There is no installer for Windows yet; build from source (see the repository
+`README.md`). Windows builds always store the API key in Windows Credential
+Manager (encrypted per user), never in a plain file.
+
+Sign in yourself, in your own PowerShell window. Do not have an AI agent run
+`sakana login` for you or paste the key into a chat: the key would end up in
+its transcript.
+
+```powershell
+.\cli\target\release\sakana.exe login    # browser sign-in: no key to paste
+.\cli\target\release\sakana.exe doctor   # "api key  found (login)"
+```
+
+`login --manual` echoes the pasted key on screen. Make sure no one is watching
+or recording, and run `Clear-History` and `cls` afterwards. Do not persist the
+key with `setx SAKANA_API_KEY`: that leaves it in plain text in the registry
+and in every process's environment.
+
 ### Starting & Resuming Sessions
 
 ```sh
