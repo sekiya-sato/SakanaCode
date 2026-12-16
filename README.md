@@ -10,6 +10,16 @@
   <img src="assets/logo.png" alt="Sakana Code" width="128" />
 </p>
 
+<p>
+## 注意！！！
+
+
+このリポジトリは、Sakana Code を fork して、さらに Windows対応したものです。
+
+
+ただし動作保証はいたしません。
+</p>
+
 <p align="center">
   <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a> 
 </p>

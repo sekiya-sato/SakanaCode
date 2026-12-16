@@ -1,10 +1,11 @@
 //! Kernel sandbox for the processes the agent spawns (`bash`): one backend per
 //! OS, each enforcing the OS-neutral path rules of [`Policy`]. Every OS choice
 //! lives in this file.
-#![cfg_attr(target_os = "windows", allow(dead_code))]
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 // Pure text, so Linux CI tests the profile too.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
@@ -24,14 +25,19 @@ pub use linux::warning;
 use linux::{confine, name};
 #[cfg(target_os = "macos")]
 use macos::confine;
+#[cfg(target_os = "windows")]
+pub use windows::warning;
+#[cfg(target_os = "windows")]
+use windows::{confine, name};
 
 /// What confines `bash` under `policy` in `cwd`, proven by running
 /// `bash -c true` there the way a confined tool call does; the error is why
 /// such calls are refused.
 pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
     let name = name(policy)?;
-    let out = command(policy, cwd, "bash")?
-        .args(["-c", "true"])
+    let (shell, args) = PROBE;
+    let out = command(policy, cwd, shell)?
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
@@ -47,6 +53,16 @@ pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
     );
     Ok(name)
 }
+
+/// The shell a confined tool call runs, and arguments that make it do nothing.
+#[cfg(not(target_os = "windows"))]
+const PROBE: (&str, &[&str]) = ("bash", &["-c", "true"]);
+/// Windows registers the PowerShell tool in place of `bash`.
+#[cfg(target_os = "windows")]
+const PROBE: (&str, &[&str]) = (
+    "powershell.exe",
+    &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+);
 
 /// What a policy asks for and this host's sandbox does not give, with the
 /// cause, for a host program to show.
@@ -72,7 +88,7 @@ impl std::fmt::Display for Warning {
 }
 
 /// Nothing here: the sandbox holds every rule or refuses.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn warning(_policy: &Policy) -> Option<Warning> {
     None
 }
@@ -86,11 +102,15 @@ fn name(_policy: &Policy) -> anyhow::Result<String> {
 /// Called first in a host's `main`: a no-op in an ordinary run.
 ///
 /// On Linux the sandbox starts the host program again inside itself, to apply
-/// the rules a process can only put on itself. In that run this becomes the
-/// command and never returns, or fails, and the host must exit.
+/// the rules a process can only put on itself; on Windows, to start the
+/// command under a restricted token, which tokio cannot. In that run this
+/// becomes (or waits for) the command and never returns, or fails, and the
+/// host must exit.
 pub fn enter() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     linux::enter(std::env::args_os())?;
+    #[cfg(target_os = "windows")]
+    windows::enter(std::env::args_os())?;
     Ok(())
 }
 
@@ -134,13 +154,13 @@ fn detach_from_terminal(cmd: &mut Command) {
 }
 
 /// No backend, so confined modes refuse to run commands.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn name(_policy: &Policy) -> anyhow::Result<String> {
     anyhow::bail!("this OS has no kernel sandbox")
 }
 
 /// No backend: fail closed rather than silently run unconfined.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn confine(
     _policy: &Policy,
     _home: Option<&Path>,
